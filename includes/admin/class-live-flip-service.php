@@ -1,178 +1,179 @@
 <?php
 namespace KCFH\Streaming;
 
-use KCFH\Streaming\Asset_Service;
-use KCFH\Streaming\CPT_Client;
-
 if (!defined('ABSPATH')) exit;
 
-class Live_Flip_Service {
-  const CRON_HOOK = 'kcfh_live_flip_check';
-  const AJAX_CHECK = 'kcfh_check_vod';
+final class Live_Flip_Service {
+    const CRON_HOOK = 'kcfh_replay_check_session';
+    const AJAX_CHECK = 'kcfh_check_vod';
+    const AJAX_LIVE = 'kcfh_check_live_player';
+    const META_SESSION = '_kcfh_replay_session';
+    const MAX_CHECKS = 480; // About 24 hours, plus any scheduler delay.
 
-  /** Boot: cron + ajax */
-  public static function boot() {
-    add_action(self::CRON_HOOK, [__CLASS__, 'cron_flip_check'], 10, 1);
-
-    add_action('wp_ajax_' . self::AJAX_CHECK, [__CLASS__, 'ajax_check_vod']);
-    add_action('wp_ajax_nopriv_' . self::AJAX_CHECK, [__CLASS__, 'ajax_check_vod']);
-  }
-
-  /**
-   * Schedule a one-shot flip for a client at $end_ts (UTC).
-   * If a job exists, reschedule it.
-   */
-  public static function schedule_flip(int $client_id, int $end_ts) {
-    $hook_args = ['client_id' => $client_id];
-    self::unschedule_flip($client_id);
-    if ($end_ts > time()) {
-      wp_schedule_single_event($end_ts + 30, self::CRON_HOOK, $hook_args); // 30s buffer
+    public static function boot(): void {
+        add_action(self::CRON_HOOK, [self::class, 'check_recording'], 10, 3);
+        add_action('wp_ajax_' . self::AJAX_CHECK, [self::class, 'ajax_check_vod']);
+        add_action('wp_ajax_nopriv_' . self::AJAX_CHECK, [self::class, 'ajax_check_vod']);
+        add_action('wp_ajax_' . self::AJAX_LIVE, [self::class, 'ajax_check_live_player']);
+        add_action('wp_ajax_nopriv_' . self::AJAX_LIVE, [self::class, 'ajax_check_live_player']);
+        add_action('template_redirect', [self::class, 'prevent_client_page_cache']);
     }
-  }
 
-  public static function unschedule_flip(int $client_id) {
-    $timestamp = wp_next_scheduled(self::CRON_HOOK, ['client_id' => $client_id]);
-    if ($timestamp) wp_unschedule_event($timestamp, self::CRON_HOOK, ['client_id' => $client_id]);
-  }
+    public static function prevent_client_page_cache(): void {
+        if (isset($_GET['kcfh_client'])) nocache_headers();
+    }
 
-  /** Cron: after end time, attach latest asset to client and cache playback id */
-  public static function cron_flip_check(array $args) {
-    $client_id = (int)($args['client_id'] ?? 0);
-    if (!$client_id) return;
+    public static function session(int $client_id): array {
+        $session = get_post_meta($client_id, self::META_SESSION, true);
+        return is_array($session) ? $session : [];
+    }
 
-    // If VOD already assigned, nothing to do
-    $existing_asset = get_post_meta($client_id, '_kcfh_asset_id', true);
-    $existing_pb    = get_post_meta($client_id, '_kcfh_playback_id', true);
-    if ($existing_asset && $existing_pb) return;
-
-    $asset = self::find_latest_asset_for_client($client_id);
-    if (!$asset) return;
-
-    // Rename asset on Mux to client's title
-    $client_title = get_the_title($client_id);
-    if (!empty($client_title)) {
-        $rename = Asset_Service::update_asset_title($asset['id'], $client_title);
-        if (is_wp_error($rename)) {
-            error_log('[KCFH] Failed to update Mux title for asset '
-                . $asset['id'] . ': ' . $rename->get_error_message());
+    public static function begin(int $client_id, string $stream_id, string $tag, int $started): bool {
+        $session = ['stream_id' => $stream_id, 'tag' => $tag, 'started' => $started, 'state' => 'pending'];
+        if (!update_post_meta($client_id, self::META_SESSION, $session)) return false;
+        if (!self::schedule($client_id, $tag, 0, 30)) {
+            self::finish($client_id, $session, 'review');
+            return false;
         }
+        return true;
     }
 
-    update_post_meta($client_id, '_kcfh_asset_id', $asset['id']);
-    if (!empty($asset['playback_ids'][0]['id'])) {
-        update_post_meta($client_id, '_kcfh_playback_id', $asset['playback_ids'][0]['id']);
+    private static function schedule(int $client_id, string $tag, int $attempt, int $delay): bool {
+        $args = [$client_id, $tag, $attempt];
+        if (wp_next_scheduled(self::CRON_HOOK, $args)) return true;
+        return (bool) wp_schedule_single_event(time() + $delay, self::CRON_HOOK, $args);
     }
 
-    if (!empty($client_title)) {
-        update_post_meta($client_id, '_kcfh_vod_title', sanitize_text_field($client_title));
+    private static function finish(int $client_id, array $session, string $state): void {
+        $next = $session;
+        $next['state'] = $state;
+        update_post_meta($client_id, self::META_SESSION, $next, $session);
     }
 
-  }
+    public static function matches_asset(array $asset, array $session): bool {
+        if (empty($asset['id']) || empty($session['tag']) ||
+            ($asset['live_stream_id'] ?? '') !== ($session['stream_id'] ?? '') ||
+            (int) ($asset['created_at'] ?? 0) < (int) $session['started'] - 5) return false;
+        return !empty($session['observed_asset_id'])
+            ? $asset['id'] === $session['observed_asset_id']
+            : ($asset['passthrough'] ?? '') === $session['tag'];
+    }
 
-      /**
-     * Try to find and attach the latest READY asset for this client by passthrough.
-     * Returns playback_id (string) on success, '' otherwise.
-     */
-    public static function maybe_attach_ready_asset(int $client_id): string {
-        // Ask Mux for newest ready assets with passthrough "client-{id}"
-        $resp = Asset_Service::fetch_assets([
-            'limit'      => 1,
-            'order'      => 'created_at',
-            'direction'  => 'desc',
-            'status'     => 'ready',
-            'passthrough'=> 'client-' . $client_id,   // <-- make sure you set this when you Set Live
-        ], 30);
+    public static function observe_active_asset(int $client_id, array $session, array $stream, array $asset): array {
+        if (($session['state'] ?? '') !== 'pending' || !empty($session['observed_asset_id']) ||
+            empty($session['tag']) || ($stream['status'] ?? '') !== 'active' ||
+            ($stream['passthrough'] ?? '') !== $session['tag'] || empty($asset['id']) ||
+            ($stream['active_asset_id'] ?? '') !== $asset['id'] ||
+            ($asset['live_stream_id'] ?? '') !== ($session['stream_id'] ?? '') ||
+            (int) ($asset['created_at'] ?? 0) < (int) $session['started'] - 5) return $session;
+        $updated = $session;
+        $updated['observed_asset_id'] = $asset['id'];
+        update_post_meta($client_id, self::META_SESSION, $updated, $session);
+        return self::session($client_id);
+    }
 
-        if (is_wp_error($resp) || empty($resp['assets'][0])) return '';
+    public static function check_recording(int $client_id, string $tag, int $attempt): void {
+        $session = self::session($client_id);
+        if (($session['tag'] ?? '') !== $tag || ($session['state'] ?? '') !== 'pending') return;
+        if (get_post_type($client_id) !== CPT_Client::POST_TYPE || get_post_status($client_id) !== 'publish') {
+            self::finish($client_id, $session, 'review');
+            return;
+        }
+        // Queue the next check before network calls so a failed request doesn't strand the replay.
+        if ($attempt >= self::MAX_CHECKS || !self::schedule($client_id, $tag, $attempt + 1, 180)) {
+            self::finish($client_id, $session, 'review');
+            return;
+        }
 
-        $asset = $resp['assets'][0];
-
-        // Get playback id
-        $pb = Asset_Service::first_public_playback_id($asset);
-        if (!$pb) return '';
-
-        // Client title for naming
-        $client_title = get_the_title($client_id);
-
-        // Try to rename the Mux asset to match the client title
-        if (!empty($client_title)) {
-            $rename = Asset_Service::update_asset_title($asset['id'], $client_title);
-            if (is_wp_error($rename)) {
-                // Don’t break anything if rename fails – just log it.
-                error_log('[KCFH] Failed to update Mux title for asset '
-                    . $asset['id'] . ': ' . $rename->get_error_message());
+        if (empty($session['observed_asset_id']) && Live_Scheduler::owns_broadcast($client_id)) {
+            $stream = Live_Service::get_live_stream($session['stream_id']);
+            if (!is_wp_error($stream) && ($stream['status'] ?? '') === 'active' &&
+                ($stream['passthrough'] ?? '') === $tag && !empty($stream['active_asset_id'])) {
+                $active = Asset_Service::get_asset_raw((string) $stream['active_asset_id']);
+                if (!is_wp_error($active)) {
+                    $session = self::observe_active_asset($client_id, $session, $stream, $active);
+                    if (($session['tag'] ?? '') !== $tag || ($session['state'] ?? '') !== 'pending') return;
+                }
             }
         }
-
-        // Persist to client (use client title as VOD title if available)
-        update_post_meta($client_id, '_kcfh_asset_id',    $asset['id']);
-        update_post_meta($client_id, '_kcfh_playback_id', $pb);
-        update_post_meta(
-            $client_id,
-            '_kcfh_vod_title',
-            !empty($client_title)
-                ? sanitize_text_field($client_title)
-                : (!empty($asset['title']) ? sanitize_text_field($asset['title']) : '')
-        );
-        update_post_meta(
-            $client_id,
-            '_kcfh_external_id',
-            !empty($asset['external_id']) ? sanitize_text_field($asset['external_id']) : ''
-        );
-
-        return $pb;
-
-    }
-
-      /** AJAX poll from front-end to know when VOD is ready */
-    public static function ajax_check_vod() {
-        $client_id = isset($_GET['client_id']) ? (int) $_GET['client_id'] : 0;
-        if (!$client_id) wp_send_json_success(['ready' => false]);
-
-        // 1) If already assigned, great.
-        $pb = (string) get_post_meta($client_id, '_kcfh_playback_id', true);
-        if (!$pb) {
-            // 2) Try to auto-attach the freshest READY asset for this client.
-            $pb = self::maybe_attach_ready_asset($client_id);
+        if (!empty($session['observed_asset_id'])) {
+            self::complete_recording($client_id, $session, $session['observed_asset_id']);
+            return;
         }
 
-        if ($pb) {
-          /*
-          this wp function returns a json function if success
-          {
-            "success": true,
-            "data": {
-              "ready": true,
-              "playback_id": "abcd1234"
+        $scan_key = 'kcfh_replay_scan_' . md5($tag);
+        $scan = get_transient($scan_key);
+        $cursor = is_array($scan) ? (string) $scan['cursor'] : '';
+        $matches = is_array($scan) ? $scan['matches'] : [];
+        for ($page = 0; $page < 3; ++$page) {
+            $result = Asset_Service::list_recording_page($session['stream_id'], $cursor);
+            if (is_wp_error($result)) {
+                // A saved cursor can expire. Start a fresh scan on the next check.
+                delete_transient($scan_key);
+                return;
             }
-          }
-          */
-            wp_send_json_success(['ready' => true, 'playback_id' => $pb]);
-        } else {
-            wp_send_json_success(['ready' => false]);
+            foreach ($result['data'] as $asset) {
+                if (($asset['passthrough'] ?? '') !== $tag) continue;
+                if (empty($asset['id']) || (int) ($asset['created_at'] ?? 0) < $session['started'] - 5) {
+                    self::finish($client_id, $session, 'review');
+                    return;
+                }
+                $matches[$asset['id']] = $asset;
+            }
+            $cursor = (string) ($result['next_cursor'] ?? '');
+            if ($cursor === '') break;
+        }
+        if (count($matches) > 1) {
+            delete_transient($scan_key);
+            self::finish($client_id, $session, 'review');
+            return;
+        }
+        if ($cursor !== '') {
+            set_transient($scan_key, ['cursor' => $cursor, 'matches' => $matches], 3600);
+            return;
+        }
+        delete_transient($scan_key);
+        if (!$matches) return;
+
+        $candidate = reset($matches);
+        self::complete_recording($client_id, $session, $candidate['id']);
+    }
+
+    private static function complete_recording(int $client_id, array $session, string $asset_id): void {
+        $asset = Asset_Service::get_asset_raw($asset_id);
+        if (is_wp_error($asset)) return;
+        if (($asset['id'] ?? '') !== $asset_id || !self::matches_asset($asset, $session)) {
+            self::finish($client_id, $session, 'review');
+            return;
+        }
+        if (($asset['status'] ?? '') === 'errored') {
+            self::finish($client_id, $session, 'review');
+            return;
+        }
+        if (($asset['status'] ?? '') !== 'ready' || !empty($asset['is_live'])) return;
+
+        // A live asset can become "ready" before its broadcast has actually finished.
+        $stream = Live_Service::get_live_stream($session['stream_id']);
+        if (is_wp_error($stream) || !in_array($stream['status'] ?? '', ['idle', 'disabled', 'active'], true)) return;
+        if (($stream['active_asset_id'] ?? '') === $asset['id'] ||
+            ($stream['status'] === 'active' && empty($stream['active_asset_id']))) return;
+
+        $saved = VOD_Assignment::assign_verified($client_id, $asset, $session);
+        if (is_wp_error($saved) && !in_array($saved->get_error_code(), ['kcfh_replay_busy', 'kcfh_replay_stale'], true)) {
+            self::finish($client_id, $session, 'review');
         }
     }
 
-  /** Helper: newest READY asset with passthrough=client-<id> */
-  private static function find_latest_asset_for_client(int $client_id) {
-    if (!class_exists('\KCFH\Streaming\Asset_Service')) return null;
-
-    // Pull a small page of newest assets; filter by passthrough and status
-    $res = Asset_Service::fetch_assets([
-      'limit'     => 15,
-      'order'     => 'created_at',
-      'direction' => 'desc',
-      'status'    => 'ready',
-    ], 15);
-
-    if (is_wp_error($res) || empty($res['assets'])) return null;
-
-    foreach ($res['assets'] as $a) {
-      $pt = isset($a['passthrough']) ? (string)$a['passthrough'] : '';
-      if ($pt === 'client-' . $client_id) {
-        return $a; // newest match
-      }
+    /** Public status is read-only. No Mux request, rename or assignment is performed. */
+    public static function ajax_check_vod(): void {
+        nocache_headers();
+        $client_id = isset($_GET['client_id']) && is_scalar($_GET['client_id']) ? (int) $_GET['client_id'] : 0;
+        $client = $client_id > 0 ? get_post($client_id) : null;
+        wp_send_json_success(\KCFH\Streaming\Gallery_Utils::public_player_state($client));
     }
-    return null;
-  }
+
+    public static function ajax_check_live_player(): void {
+        nocache_headers();
+        wp_send_json_success(Gallery_Utils::public_live_only_state());
+    }
 }

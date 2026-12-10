@@ -24,6 +24,7 @@ class Gallery_Display
     public static function bootstrap(): void
     {
         add_shortcode('KCFHGallery', [__CLASS__, 'render_shortcode']);
+        add_shortcode('KCFHLive', [__CLASS__, 'render_live_shortcode']);
         add_action('wp_enqueue_scripts', [__CLASS__, 'register_assets']);
 
         // AJAX endpoints (public + logged-in)
@@ -116,6 +117,17 @@ class Gallery_Display
                 'nonce'   => $nonce,
                 'queryParam' => 'kcfh_client',
             ]
+        );
+    }
+
+    public static function render_live_shortcode(): string
+    {
+        wp_enqueue_style(self::STYLE_HANDLE);
+        return Gallery_Single::render_player(
+            Gallery_Utils::public_live_only_state(),
+            Live_Flip_Service::AJAX_LIVE,
+            0,
+            'No live stream at the moment.'
         );
     }
 

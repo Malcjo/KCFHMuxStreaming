@@ -1,181 +1,133 @@
 <?php
-namespace KCFH\STREAMING;
+namespace KCFH\Streaming;
 
-use KCFH\STREAMING\Admin_Util;
+if (!defined('ABSPATH')) exit;
 
-if (!defined('ABSPATH')) { exit; }
-
-/**
- * Handles the single client view: mux-player + polling script.
- */
-class Gallery_Single
-{
-    /**
-     * Render the single view for a given client slug.
-     *
-     * @param string $slug
-     * @return string
-     */
-    public static function render_single_view(string $slug): string
-    {
-        ob_start();
-
-        $slug   = sanitize_title($slug);
-        $client = get_page_by_path($slug, OBJECT, 'kcfh_client');
-
-        if (!$client) {
-            echo '<p class="kcfh-empty">Client not found.</p>';
-            return ob_get_clean();
+final class Gallery_Single {
+    public static function render_single_view(string $slug): string {
+        $client = get_page_by_path(sanitize_title($slug), OBJECT, CPT_Client::POST_TYPE);
+        if (!Gallery_Utils::is_public_client($client)) {
+            return '<p class="kcfh-empty">Video unavailable for this client.</p>';
         }
-
+        $state = Gallery_Utils::public_player_state($client);
         $client_id = (int) $client->ID;
-        $play      = Gallery_Utils::determine_playback_for_client($client_id);
-
-        if (!$play) {
-            echo '<p class="kcfh-empty">Video unavailable for this client.</p>';
-            return ob_get_clean();
-        }
-
-        $name = esc_html(get_the_title($client));
-        $dob  = esc_html(get_post_meta($client_id, '_kcfh_dob', true));
-        $dod  = esc_html(get_post_meta($client_id, '_kcfh_dod', true));
-
-        $back_url = esc_url(remove_query_arg('kcfh_client'));
-        $pbid     = esc_attr($play['playback_id']);
-        $is_live  = !empty($play['is_live']);
-
-        // Live flip data
-        $end_utc = (int) get_post_meta(
-            $client_id,
-            \KCFH\Streaming\CPT_Client::META_END_AT,
-            true
-        );
-
+        $dob = get_post_meta($client_id, '_kcfh_dob', true);
+        $dod = get_post_meta($client_id, '_kcfh_dod', true);
+        ob_start();
         ?>
         <div class="kcfh-single">
-            <a class="kcfh-back" href="<?php echo $back_url; ?>" onclick="reloadPage()">&larr; Back</a>
-            <h2 class="kcfh-single-title"><?php echo $name; ?></h2>
-
+            <a class="kcfh-back" href="<?php echo esc_url(remove_query_arg('kcfh_client')); ?>">&larr; Back</a>
+            <h2 class="kcfh-single-title"><?php echo esc_html(get_the_title($client)); ?></h2>
             <?php if ($dob || $dod): ?>
-                <p class="kcfh-single-dates">
-                    <?php echo esc_html(trim("{$dob} – {$dod}", " – ")); ?>
-                </p>
+                <p class="kcfh-single-dates"><?php echo esc_html(trim("$dob – $dod", " – ")); ?></p>
             <?php endif; ?>
-
-            <!-- mux-player -->
-            <script type="module" src="https://cdn.jsdelivr.net/npm/@mux/mux-player"></script>
-
-            <div id="kcfhPlayerWrap"
-                 data-client-id="<?php echo (int) $client_id; ?>"
-                 data-end-utc="<?php echo (int) $end_utc; ?>"
-                 data-ajax-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
-                 data-ajax-action="<?php echo esc_attr(\KCFH\Streaming\Live_Flip_Service::AJAX_CHECK); ?>"
-                 data-live-stream-id="<?php echo esc_attr(\KCFH\Streaming\Streaming_Settings::get_live_stream_id()); ?>">
-                <mux-player id="kcfhPlayer"
-                            stream-type="<?php echo $is_live ? 'live' : 'on-demand'; ?>"
-                            playback-id="<?php echo $pbid; ?>"
-                            style="width:100%;max-width:1080px;height:auto;"
-                            thumbnail-time="2"
-                            playsinline
-                            crossorigin
-                            default-hidden-captions
-                ></mux-player>
-            </div>
+            <?php echo self::render_player($state, Live_Flip_Service::AJAX_CHECK, $client_id); ?>
         </div>
-        <script>
-        function reloadPage(){
-            location.reload();
-            console.log("Page reloaded");
-        }
-        </script>
         <?php
-
-        // Inline polling script
-        self::render_polling_script($client_id, $end_utc);
-
         return ob_get_clean();
-
-
-
     }
 
-    /**
-     * Inline JS that polls the server to flip from LIVE to VOD when ready.
-     */
-    private static function render_polling_script(int $client_id, int $end_utc): void
-    {
+    public static function render_player(array $state, string $ajax_action, int $client_id, string $unavailable_message = 'Video is not available.'): string {
+        $messages = [
+            'upcoming' => 'Stream starting soon',
+            'processing' => 'Preparing replay…',
+            'live' => 'Connecting to the live stream…',
+            'ready' => 'Loading replay…',
+            'unavailable' => $unavailable_message,
+        ];
+        $message = $messages[$state['state']] ?? $messages['unavailable'];
+        ob_start();
         ?>
+            <script type="module" src="https://cdn.jsdelivr.net/npm/@mux/mux-player"></script>
+            <div class="kcfh-player-stage"
+                 data-initial-status="<?php echo esc_attr(wp_json_encode($state)); ?>"
+                 data-messages="<?php echo esc_attr(wp_json_encode($messages)); ?>"
+                 data-client-id="<?php echo esc_attr((string) $client_id); ?>"
+                 data-ajax-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
+                 data-ajax-action="<?php echo esc_attr($ajax_action); ?>">
+                <p class="kcfh-player-message" data-kcfh-status role="status"><?php echo esc_html($message); ?></p>
+            </div>
         <script>
-            (function () {
-                const wrap = document.getElementById('kcfhPlayerWrap');
-                if (!wrap) return;
+        (() => {
+            const wrapper = document.currentScript?.previousElementSibling;
+            if (!wrapper?.matches('.kcfh-player-stage')) return;
+            const statusMessage = wrapper.querySelector('[data-kcfh-status]');
+            const messages = JSON.parse(wrapper.dataset.messages);
+            const pollUrl = new URL(wrapper.dataset.ajaxUrl);
+            pollUrl.searchParams.set('action', wrapper.dataset.ajaxAction);
+            if (wrapper.dataset.clientId !== '0') pollUrl.searchParams.set('client_id', wrapper.dataset.clientId);
+            let requestRunning = false;
+            let currentState = '';
+            let lastPoll = 0;
 
-                const clientId     = wrap.dataset.clientId;
-                const endUtc       = parseInt(wrap.dataset.endUtc || '0', 10);
-                const ajaxUrl      = wrap.dataset.ajaxUrl;
-                const ajaxAction   = wrap.dataset.ajaxAction;   // e.g. kcfh_check_vod
-                const liveStreamId = wrap.dataset.liveStreamId || '';
+            function showMessage(message) {
+                if (statusMessage.textContent !== message) statusMessage.textContent = message;
+                statusMessage.hidden = false;
+            }
 
-                // helper to switch the mux player from LIVE to on-demand
-                function swapToVOD(playbackId) {
-                    const p = document.getElementById('kcfhPlayer');
-                    if (!p) {
-                        console.warn('[KCFH] mux-player not found; reloading page');
-                        location.reload(); //reload the page
-                        return;
-                    }
-                    p.setAttribute('stream-type', 'on-demand');
-                    p.setAttribute('playback-id', playbackId);
-
-                    // Force the web component to re-init
-                    const clone = p.cloneNode(true);
-                    p.replaceWith(clone);
+            function render(status) {
+                const player = wrapper.querySelector('mux-player');
+                currentState = status.state;
+                const playback = typeof status.playback_id === 'string' ? status.playback_id : '';
+                if (!playback || !['live', 'ready'].includes(status.state)) {
+                    if (player) player.remove();
+                    showMessage(messages[status.state] || messages.unavailable);
+                    return;
                 }
-
-                async function checkVOD() {
-                    try {
-                        const url = new URL(ajaxUrl);
-                        url.searchParams.set('action', ajaxAction);
-                        url.searchParams.set('client_id', clientId);
-
-                        const r    = await fetch(url.toString(), {credentials: 'same-origin'});
-                        const text = await r.text();
-                        let data;
-
-                        try {
-                            data = JSON.parse(text);
-                        } catch (e) {
-                            console.warn('[KCFH] JSON parse error:', e);
-                            return false;
-                        }
-
-                        if (data && data.success && data.data && data.data.ready && data.data.playback_id) {
-                            swapToVOD(data.data.playback_id);
-                            return true;
-                        }
-                    } catch (e) {
-                        console.warn('[KCFH] Poll error:', e);
-                    }
-                    return false;
+                const streamType = status.state === 'live' ? 'live' : 'on-demand';
+                if (!player || player.getAttribute('stream-type') !== streamType ||
+                    player.getAttribute('playback-id') !== playback) {
+                    const next = document.createElement('mux-player');
+                    next.setAttribute('stream-type', streamType);
+                    next.setAttribute('playback-id', playback);
+                    next.setAttribute('playsinline', '');
+                    next.setAttribute('crossorigin', '');
+                    next.setAttribute('default-hidden-captions', '');
+                    next.setAttribute('thumbnail-time', '2');
+                    next.className = 'kcfh-stage-player kcfh-stage-player-loading';
+                    showMessage(messages[status.state]);
+                    const reveal = () => {
+                        if (wrapper.querySelector('mux-player') !== next) return;
+                        next.classList.remove('kcfh-stage-player-loading');
+                        statusMessage.hidden = true;
+                    };
+                    next.addEventListener('loadedmetadata', reveal, {once: true});
+                    next.addEventListener('canplay', reveal, {once: true});
+                    if (status.state === 'live') next.addEventListener('ended', poll);
+                    if (player) player.replaceWith(next);
+                    else wrapper.append(next);
                 }
+            }
 
-                function startPolling() {
-                    const tryOnce = () => checkVOD().then(ok => {
-                        if (!ok) setTimeout(tryOnce, 15000);
-                    });
-                    tryOnce();
+            async function poll() {
+                if (requestRunning || document.hidden) return;
+                requestRunning = true;
+                lastPoll = Date.now();
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 8000);
+                try {
+                    const response = await fetch(pollUrl, {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
+                    if (!response.ok) throw new Error('Status unavailable');
+                    const result = await response.json();
+                    if (result.success && result.data && typeof result.data.state === 'string') render(result.data);
+                } catch (error) {
+                    // A network failure is not proof that the broadcast ended.
+                } finally {
+                    clearTimeout(timeout);
+                    requestRunning = false;
                 }
-
-                // If stream end time is in the past, start polling immediately;
-                // otherwise wait until end time + small buffer.
-                if (!endUtc || (Date.now() / 1000) >= endUtc) {
-                    startPolling();
-                } else {
-                    const delayMs = Math.max(0, (endUtc * 1000) - Date.now() + 5000);
-                    setTimeout(startPolling, delayMs);
-                }
-            })();
+            }
+            document.addEventListener('visibilitychange', poll);
+            setInterval(() => {
+                const interval = currentState === 'ready' || (currentState === 'unavailable' && wrapper.dataset.clientId !== '0')
+                    ? 30000 : 5000;
+                if (Date.now() - lastPoll >= interval) poll();
+            }, 5000);
+            render(JSON.parse(wrapper.dataset.initialStatus));
+            poll();
+        })();
         </script>
         <?php
+        return ob_get_clean();
     }
 }

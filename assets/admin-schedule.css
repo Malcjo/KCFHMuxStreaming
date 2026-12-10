@@ -1,0 +1,160 @@
+.kcfh-schedule-editor {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-top: 12px;
+}
+
+#kcfh-schedule-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.kcfh-schedule-point {
+  min-width: 0;
+}
+
+.kcfh-schedule-point legend {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.kcfh-schedule-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.kcfh-schedule-fields label {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.kcfh-schedule-date {
+  width: 115px;
+}
+
+.kcfh-schedule-time-picker {
+  position: relative;
+}
+
+.kcfh-schedule-time {
+  box-sizing: border-box;
+  width: 112px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kcfh-schedule-time-options {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 20;
+  box-sizing: border-box;
+  width: 132px;
+  max-height: 194px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+  color: #1d2327;
+  border: 1px solid #8c8f94;
+  border-radius: 3px;
+  box-shadow: 0 3px 9px rgba(0, 0, 0, .15);
+}
+
+.kcfh-schedule-time-options [role="option"] {
+  padding: 3px 8px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.kcfh-schedule-time-options [role="option"]:hover,
+.kcfh-schedule-time-options [aria-selected="true"] {
+  color: #fff;
+  background: #2271b1;
+}
+
+.kcfh-schedule-fields .ui-datepicker-trigger {
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.kcfh-schedule-calendar {
+  box-sizing: border-box;
+  width: 244px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+  border: 1px solid #c3c4c7;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
+}
+
+.kcfh-schedule-calendar .ui-datepicker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.kcfh-schedule-calendar .ui-datepicker-title {
+  display: flex;
+  gap: 4px;
+}
+
+.kcfh-schedule-calendar .ui-datepicker-prev,
+.kcfh-schedule-calendar .ui-datepicker-next {
+  cursor: pointer;
+  padding: 4px;
+}
+
+.kcfh-schedule-calendar .ui-datepicker-next {
+  order: 1;
+}
+
+.kcfh-schedule-calendar .ui-datepicker-prev::before {
+  content: "‹";
+}
+
+.kcfh-schedule-calendar .ui-datepicker-next::before {
+  content: "›";
+}
+
+.kcfh-schedule-calendar .ui-datepicker-prev span,
+.kcfh-schedule-calendar .ui-datepicker-next span {
+  position: absolute;
+  clip-path: inset(50%);
+}
+
+.kcfh-schedule-calendar table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: center;
+}
+
+.kcfh-schedule-calendar th,
+.kcfh-schedule-calendar td {
+  padding: 2px;
+}
+
+.kcfh-schedule-calendar td a {
+  display: block;
+  padding: 4px 0;
+  border-radius: 4px;
+  text-decoration: none;
+}
+
+.kcfh-schedule-calendar td a:hover,
+.kcfh-schedule-calendar td a:focus {
+  background: #eaf3fa;
+}
+
+.kcfh-schedule-calendar .ui-datepicker-today a {
+  box-shadow: inset 0 0 0 1px #2271b1;
+}
+
+.kcfh-schedule-calendar td a.ui-state-active {
+  background: #2271b1;
+  color: #fff;
+}

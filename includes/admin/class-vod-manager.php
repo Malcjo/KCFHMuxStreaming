@@ -4,6 +4,7 @@ namespace KCFH\Streaming\Admin;
 use KCFH\Streaming\Asset_Service;
 use KCFH\Streaming\CPT_Client;
 use KCFH\Streaming\Admin_Util;
+use KCFH\Streaming\VOD_Assignment;
 
 if (!defined('ABSPATH')) exit;
 
@@ -13,7 +14,6 @@ final class Vod_Manager {
         if (!current_user_can('kcfh_streaming_access')) wp_die('Permission denied');
 
         AdminToolbar::render('vod');
-        $preparing_asset = get_option('kcfh_mp4_preparing_asset', '');
 
         $notice = isset($_GET['kcfh_notice']) ? sanitize_text_field($_GET['kcfh_notice']) : '';
         $msg    = isset($_GET['kcfh_msg']) ? wp_kses_post(wp_unslash($_GET['kcfh_msg'])) : '';
@@ -69,13 +69,10 @@ final class Vod_Manager {
         <table class="widefat striped">
           <thead>
             <tr>
-              <th>Asset ID</th>
               <th>Created</th>
               <th>Title</th>
               <th>Status</th>
               <th>Duration</th>
-              <th>Creator ID</th>
-              <th>External ID</th>
               <th>Preview</th>
               <th>Assign to Client</th>
               <th>Actions</th>
@@ -92,12 +89,10 @@ final class Vod_Manager {
                 ? date_i18n(get_option('date_format').' '.get_option('time_format'), $created_timestamp)
                 : '—';
 
-            $title      = $a['title']       ? esc_html($a['title'])       : '—';
+            $title      = $a['title'] ?: 'Untitled video';
             $status     = !empty($a['status']) ? sanitize_key($a['status']) : 'unknown';
             $is_ready   = ($status === 'ready');
             $duration   = !empty($a['duration']) ? self::format_timecode((float) $a['duration']) : '—';
-            $creator_id = $a['creator_id']  ? esc_html($a['creator_id'])  : '—';
-            $external   = $a['external_id'] ? esc_html($a['external_id']) : '—';
 
             $current_client_id = 0;
             foreach ($client_vod_map as $cid => $assigned_asset) {
@@ -108,13 +103,12 @@ final class Vod_Manager {
             $thumb = ($pid && $is_ready) ? esc_url(add_query_arg(['width'=>320,'height'=>180,'time'=>2,'fit_mode'=>'smartcrop'], "https://image.mux.com/$pid/thumbnail.jpg")) : '';
 
             echo '<tr>';
-            echo '<td style="font-family:monospace">'.esc_html($a['id']).'</td>';
             echo '<td>'.esc_html($created).'</td>';
-            echo '<td>'.$title.'</td>';
+            echo '<td><strong>'.esc_html($title).'</strong>';
+            self::render_recording_form($a['id'], 'rename', $a['title']);
+            echo '</td>';
             echo '<td><span class="kcfh-vod-status kcfh-vod-status--'.esc_attr($status).'">'.esc_html(ucfirst($status)).'</span></td>';
             echo '<td><code>'.esc_html($duration).'</code></td>';
-            echo '<td>'.$creator_id.'</td>';
-            echo '<td>'.$external.'</td>';
             echo '<td>'.($thumb ? '<img src="'.$thumb.'" width="160" height="90" style="border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,.12)">' : '—').'</td>';
 
             // Assign column
@@ -131,7 +125,7 @@ final class Vod_Manager {
                     $is_current = ($c->ID === $current_client_id);
                     if (!$is_current && !empty($assigned_asset)) continue;
                     $sel = $is_current ? ' selected' : '';
-                    echo '<option value="'.esc_attr($c->ID).'"'.$sel.'>'.esc_html(get_the_title($c)).' (#'.$c->ID.')</option>';
+                    echo '<option value="'.esc_attr($c->ID).'"'.$sel.'>'.esc_html(get_the_title($c)).'</option>';
                 }
             echo '</select> ';
             if ($is_ready) {
@@ -149,10 +143,17 @@ final class Vod_Manager {
                     'asset_id' => $a['id'],
                 ], admin_url('admin.php'));
                 echo '<a class="button button-primary" href="'.esc_url($editor_url).'">View / Trim</a>';
+                $download_url = wp_nonce_url(add_query_arg([
+                    'action' => 'kcfh_download_mp4', 'asset_id' => $a['id'],
+                ], admin_url('admin-post.php')), Constants::NONCE_VOD_ACTIONS);
+                echo ' <a class="button" href="'.esc_url($download_url).'">Download MP4</a>';
             } elseif ($status === 'preparing') {
                 echo '<span class="description">Processing trimmed video…</span>';
-            } else {
-                echo '—';
+            }
+            if ($current_client_id) {
+                echo '<p class="description">Unassign to delete</p>';
+            } elseif (in_array($status, ['ready', 'errored'], true)) {
+                self::render_recording_form($a['id'], 'delete');
             }
             echo '</td>';
 
@@ -183,7 +184,7 @@ final class Vod_Manager {
             : (!empty($asset['title']) ? sanitize_text_field($asset['title']) : 'Video');
 
         echo '<h1>View and Trim VOD</h1>';
-        echo '<p><strong>'.esc_html($title).'</strong><br><code>'.esc_html($asset_id).'</code></p>';
+        echo '<p><strong>'.esc_html($title).'</strong></p>';
 
         if ($status !== 'ready' || !$playback_id || $duration <= 0) {
             echo '<div class="notice notice-warning inline"><p>This Mux asset is not ready to preview or trim yet. Current status: <strong>'.esc_html($status).'</strong>.</p></div></div>';
@@ -338,10 +339,55 @@ final class Vod_Manager {
             $policy = isset($p['policy']) ? strtolower($p['policy']) : 'public';
             if ($policy === 'public' && !empty($p['id'])) return $p['id'];
         }
-        return !empty($asset['playback_ids'][0]['id']) ? $asset['playback_ids'][0]['id'] : null;
+        return null;
     }
 
     /** Actions */
+    private static function render_recording_form(string $asset_id, string $operation, string $title = ''): void {
+        $rename = $operation === 'rename';
+        ?>
+        <details style="margin-top:.5rem">
+          <summary style="cursor:pointer"><?php echo $rename ? 'Edit title' : 'Delete video'; ?></summary>
+          <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-top:.4rem">
+            <input type="hidden" name="action" value="kcfh_manage_recording">
+            <input type="hidden" name="operation" value="<?php echo esc_attr($operation); ?>">
+            <input type="hidden" name="asset_id" value="<?php echo esc_attr($asset_id); ?>">
+            <?php wp_nonce_field('kcfh_manage_recording_' . $operation . '_' . $asset_id); ?>
+            <?php if ($rename): ?>
+              <input type="text" aria-label="Video title" name="video_title" value="<?php echo esc_attr($title); ?>" maxlength="512" required>
+              <button type="submit" class="button">Save title</button>
+            <?php else: ?>
+              <label><input type="checkbox" name="confirm_delete" value="1" required> Permanently delete this video from Mux.</label>
+              <button type="submit" class="button">Delete permanently</button>
+            <?php endif; ?>
+          </form>
+        </details>
+        <?php
+    }
+
+    public static function handle_manage_recording(): void {
+        if (!current_user_can('manage_options') || !current_user_can('kcfh_streaming_access')) wp_die('Permission denied');
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') wp_die('Use the VOD Manager controls.');
+        $asset_id = isset($_POST['asset_id']) && is_string($_POST['asset_id']) ? sanitize_text_field(wp_unslash($_POST['asset_id'])) : '';
+        $operation = isset($_POST['operation']) && is_string($_POST['operation']) ? sanitize_key(wp_unslash($_POST['operation'])) : '';
+        if (!preg_match('/^[A-Za-z0-9_-]{1,128}$/D', $asset_id) || !in_array($operation, ['rename', 'delete'], true)) wp_die('Invalid video action.');
+        check_admin_referer('kcfh_manage_recording_' . $operation . '_' . $asset_id);
+
+        if ($operation === 'rename') {
+            $title = isset($_POST['video_title']) && is_string($_POST['video_title']) ? sanitize_text_field(wp_unslash($_POST['video_title'])) : '';
+            if ($title === '' || preg_match_all('/./us', $title) > 512) {
+                Notices::redirect_vod('title_invalid', 'Enter a title of up to 512 characters.');
+            }
+            $result = VOD_Assignment::rename_recording($asset_id, $title);
+        } else {
+            if (($_POST['confirm_delete'] ?? '') !== '1') Notices::redirect_vod('delete_unconfirmed', 'Confirm permanent deletion first.');
+            $result = VOD_Assignment::delete_unassigned_recording($asset_id);
+        }
+        if (is_wp_error($result)) Notices::redirect_vod('mux_err', esc_html($result->get_error_message()));
+        Notices::redirect_vod($operation === 'rename' ? 'title_saved' : 'video_deleted',
+            $operation === 'rename' ? 'Video title saved.' : 'Video permanently deleted from Mux.');
+    }
+
     public static function handle_enable_mp4(): void {
         if (!current_user_can('kcfh_streaming_access')) wp_die('Nope');
         check_admin_referer(Constants::NONCE_VOD_ACTIONS);
@@ -366,7 +412,10 @@ final class Vod_Manager {
 
         $raw = Asset_Service::get_asset_raw($asset_id);
         if (is_wp_error($raw)) {
-            Notices::redirect_vod('mux_err', 'Mux error: ' . esc_html($raw->get_error_message()));
+            Notices::redirect_vod('mux_err', 'Could not find this video in Mux.');
+        }
+        if (($raw['status'] ?? '') !== 'ready' || !empty($raw['is_live'])) {
+            Notices::redirect_vod('mux_err', 'Wait for the recording to finish before downloading.');
         }
 
         $playback_id = Asset_Service::first_public_playback_id_from_raw($raw);
@@ -387,14 +436,15 @@ final class Vod_Manager {
             exit;
         }
 
+        if (Asset_Service::static_download_is_preparing($raw)) {
+            Notices::redirect_vod('mp4_wait', 'The MP4 is still processing. Try Download MP4 again shortly.');
+        }
+
         // Not ready yet → ask Mux to prepare the MP4
         $req = Asset_Service::create_static_rendition($asset_id, 'highest');
         if (is_wp_error($req)) {
             Notices::redirect_vod('mux_err', 'Mux error: ' . esc_html($req->get_error_message()));
         }
-
-        // Remember which asset we requested, so we can grey out its button.
-        update_option('kcfh_mp4_preparing_asset', $asset_id);
 
         Notices::redirect_vod(
             'mp4_wait',
@@ -450,12 +500,9 @@ final class Vod_Manager {
             self::redirect_to_editor($asset_id, 'clip_error', $new_asset->get_error_message());
         }
 
-        $new_asset_id = isset($new_asset['id']) ? sanitize_text_field($new_asset['id']) : '';
         Notices::redirect_vod(
             'clip_created',
-            'The trimmed VOD has been created and is processing in Mux. Its Asset ID is <code>'
-            . esc_html($new_asset_id)
-            . '</code>. Refresh the list shortly, then assign the trimmed version to the client.'
+            'The trimmed video is processing. Refresh the list shortly, then find it by title and assign it to the client.'
         );
     }
 

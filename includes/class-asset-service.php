@@ -311,6 +311,31 @@ public static function get_asset_raw(string $asset_id) {
     return $body['data'];
 }
 
+/** List raw recordings from one live stream, without relying on undocumented filters. */
+public static function list_recording_page(string $live_stream_id, string $cursor = '') {
+    if (!Streaming_Settings::has_mux_credentials()) {
+        return new \WP_Error('kcfh_mux_creds', 'Mux credentials are not configured.');
+    }
+    $query = ['limit' => 100, 'live_stream_id' => $live_stream_id];
+    if ($cursor !== '') $query['cursor'] = $cursor;
+    $response = wp_remote_get(add_query_arg($query, self::API_BASE . '/assets'), [
+        'headers' => [
+            'Authorization' => 'Basic ' . base64_encode(
+                Streaming_Settings::get_mux_token_id() . ':' . Streaming_Settings::get_mux_token_secret()
+            ),
+            'Accept' => 'application/json',
+        ],
+        'timeout' => 12,
+    ]);
+    if (is_wp_error($response)) return $response;
+    $status = wp_remote_retrieve_response_code($response);
+    $body = json_decode(wp_remote_retrieve_body($response), true);
+    if ($status < 200 || $status >= 300 || !isset($body['data']) || !is_array($body['data'])) {
+        return new \WP_Error('kcfh_replay_list', 'Could not read Mux recordings.');
+    }
+    return $body;
+}
+
 /** From RAW asset, pick a ready static mp4 file name. Prefers 1080p.mp4 > highest.mp4 > any ready .mp4 */
 public static function pick_ready_static_name_from_raw(array $raw): ?string {
     $files = [];
@@ -324,7 +349,7 @@ public static function pick_ready_static_name_from_raw(array $raw): ?string {
     $ready = [];
     foreach ($files as $r) {
         $name = $r['name'] ?? '';
-        if (($r['status'] ?? '') === 'ready' && $name) $ready[$name] = true;
+        if (($r['status'] ?? $raw['static_renditions']['status'] ?? '') === 'ready' && $name) $ready[$name] = true;
     }
     if (isset($ready['1080p.mp4'])) return '1080p.mp4';
     if (isset($ready['highest.mp4'])) return 'highest.mp4';
@@ -334,6 +359,16 @@ public static function pick_ready_static_name_from_raw(array $raw): ?string {
     return null;
 }
 
+public static function static_download_is_preparing(array $raw): bool {
+    if (in_array($raw['static_renditions']['status'] ?? '', ['preparing', 'queued'], true)) return true;
+    $files = $raw['static_renditions']['files'] ?? $raw['static_renditions'] ?? [];
+    foreach (is_array($files) ? $files : [] as $file) {
+        if (is_array($file) && in_array($file['status'] ?? '', ['preparing', 'queued'], true) &&
+            ($file['resolution'] ?? '') !== 'audio-only') return true;
+    }
+    return false;
+}
+
 /** From RAW asset, get the first public playback id. */
 public static function first_public_playback_id_from_raw(array $raw): ?string {
     $pbs = $raw['playback_ids'] ?? [];
@@ -341,12 +376,13 @@ public static function first_public_playback_id_from_raw(array $raw): ?string {
         $policy = strtolower($pb['policy'] ?? 'public');
         if ($policy === 'public' && !empty($pb['id'])) return $pb['id'];
     }
-    return !empty($pbs[0]['id']) ? $pbs[0]['id'] : null;
+    return null;
 }
 
 /** Build a direct download URL for a static MP4 file. */
 public static function build_static_download_url(string $playback_id, string $static_name, string $save_as): string {
-    return "https://stream.mux.com/{$playback_id}/{$static_name}?download=" . rawurlencode($save_as);
+    return 'https://stream.mux.com/' . rawurlencode($playback_id) . '/' . rawurlencode($static_name)
+        . '?download=' . rawurlencode($save_as);
 }
 
 /** Suggest a friendly filename from RAW asset (title|external_id|passthrough + created date). */
@@ -375,6 +411,15 @@ public static function update_asset_title(string $asset_id, string $title) {
     if (!$asset_id || $title === '') {
         return new \WP_Error('kcfh_mux_no_asset', 'Missing asset_id or title for update.');
     }
+    $existing = self::get_asset_raw($asset_id);
+    if (is_wp_error($existing)) return $existing;
+    if (($existing['id'] ?? '') !== $asset_id) return new \WP_Error('kcfh_mux_asset', 'Could not verify the video.');
+    $metadata = ['title' => $title];
+    foreach (['creator_id', 'external_id'] as $field) {
+        if (isset($existing['meta'][$field]) && is_string($existing['meta'][$field])) {
+            $metadata[$field] = $existing['meta'][$field];
+        }
+    }
 
     $token_id     = Streaming_Settings::get_mux_token_id();
     $token_secret = Streaming_Settings::get_mux_token_secret();
@@ -392,14 +437,7 @@ public static function update_asset_title(string $asset_id, string $title) {
             'Content-Type'  => 'application/json',
             'Accept'        => 'application/json',
         ],
-        'body'    => wp_json_encode([
-            'meta' => [
-                'title' => $title,
-                // If you ever want to also set external_id etc, you can add:
-                // 'external_id' => 'client-' . $asset_id,
-                // 'creator_id'  => 'kcfh',
-            ],
-        ]),
+        'body'    => wp_json_encode(['meta' => $metadata]),
         'timeout' => 30,
     ];
 
@@ -421,8 +459,31 @@ public static function update_asset_title(string $asset_id, string $title) {
     // Clear any cached copy of this asset (optional but helpful)
     $cache_key = KCFH_STREAMING_CACHE_PREFIX . 'asset_' . md5($asset_id);
     delete_transient($cache_key);
+    delete_transient(KCFH_STREAMING_CACHE_PREFIX . 'asset_' . $asset_id);
+    self::bust_cache();
 
     return json_decode($body, true);
+}
+
+public static function delete_asset(string $asset_id) {
+    $token_id = Streaming_Settings::get_mux_token_id();
+    $token_secret = Streaming_Settings::get_mux_token_secret();
+    if (!$token_id || !$token_secret) return new \WP_Error('kcfh_mux_creds', 'Mux credentials are not configured.');
+
+    $response = wp_remote_request(self::API_BASE . '/assets/' . rawurlencode($asset_id), [
+        'method' => 'DELETE',
+        'headers' => ['Authorization' => 'Basic ' . base64_encode($token_id . ':' . $token_secret)],
+        'timeout' => 30,
+    ]);
+    if (is_wp_error($response)) return $response;
+    $status = wp_remote_retrieve_response_code($response);
+    if ($status < 200 || $status >= 300) {
+        return new \WP_Error('kcfh_mux_delete', 'Mux did not confirm deletion. Refresh VOD Manager before retrying.');
+    }
+    delete_transient(KCFH_STREAMING_CACHE_PREFIX . 'asset_' . md5($asset_id));
+    delete_transient(KCFH_STREAMING_CACHE_PREFIX . 'asset_' . $asset_id);
+    self::bust_cache();
+    return true;
 }
 
 /**

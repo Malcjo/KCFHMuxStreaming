@@ -51,6 +51,19 @@
 }
 
 .kcfh-card-meta { padding: .75rem .9rem; }
+.kcfh-thumb-wrap > .kcfh-badge-upcoming {
+  position: absolute;
+  inset: auto 0 0;
+  height: 25%;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  background: #fff;
+  color: #111;
+  font-size: clamp(.8rem, 2vw, 1rem);
+  font-weight: 700;
+  line-height: 1.2;
+}
 .kcfh-name { font-weight: 600; font-size: 16px; line-height: 1.3; }
 .kcfh-dates { color: #6b7280; font-size: 13px; margin-top: 2px; }
 
@@ -60,6 +73,31 @@
 .kcfh-back { display: inline-block; margin-bottom: .75rem; }
 .kcfh-single-title { margin: .25rem 0; }
 .kcfh-single-dates { color: #6b7280; margin-bottom: .75rem; }
+.kcfh-player-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background-color: #111827;
+  color: #f9fafb;
+}
+.kcfh-player-stage .kcfh-player-message {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  margin: 0;
+  padding: 1rem;
+  text-align: center;
+  color: inherit;
+}
+.kcfh-player-stage .kcfh-player-message[hidden] { display: none; }
+.kcfh-player-stage .kcfh-stage-player {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.kcfh-player-stage .kcfh-stage-player-loading { visibility: hidden; }
 
 /* Wrapper (spacing around whole bar) */
 .kcfh-search {

@@ -3,12 +3,18 @@ namespace KCFH\Streaming\Admin;
 
 use KCFH\STREAMING\Admin_Util;
 use KCFH\Streaming\CPT_Client;
+use KCFH\Streaming\Live_Scheduler;
 
 if (!defined('ABSPATH')) exit;
 
 final class All_Clients_Page {
   // Page slug
   public const SLUG = 'kcfh_clients';
+
+  public static function format_schedule_time(int $timestamp): string {
+    if ($timestamp <= 0) return '—';
+    return wp_date(get_option('date_format') . ' ' . get_option('time_format'), $timestamp, wp_timezone());
+  }
 
   public static function render(): void {
     if (!current_user_can('kcfh_streaming_access')) wp_die('Nope');
@@ -64,7 +70,7 @@ final class All_Clients_Page {
     $posts = $q->posts;
 
     // If sorting by 'live', stabilise order: live first
-    $live_id = (int) get_option(\KCFH\Streaming\Admin_UI::OPT_LIVE_CLIENT, 0);
+    $live_id = Live_Scheduler::displayed_live_client();
     if ($orderby === 'live') {
       usort($posts, function($a, $b) use ($live_id, $order) {
         $ai = ((int)$a->ID === $live_id) ? 0 : 1;
@@ -81,6 +87,7 @@ final class All_Clients_Page {
     <div class="wrap">
       <h1 class="wp-heading-inline">Clients</h1>
       <hr class="wp-header-end">
+      <p class="description">Schedule times use the site timezone: <?php echo esc_html(wp_timezone()->getName()); ?>.</p>
 
       <!-- Controls -->
       <form method="get" style="margin:12px 0 16px;">
@@ -124,16 +131,16 @@ final class All_Clients_Page {
         .kcfh-badge { display:inline-block; padding:.1rem .4rem; border-radius:8px; font-size:12px; font-weight:600; }
         .kcfh-badge--live { background:#e6ffed; color:#036b10; border:1px solid #b3f0c0; }
         .kcfh-actions a { margin-right:.5rem; }
+        .kcfh-vod-thumbnail { display:block; max-width:100%; height:auto; border-radius:5px; }
       </style>
 
       <table class="kcfh-table">
         <thead>
           <tr>
-            <th style="width:70px;">ID</th>
             <th>Name</th>
             <th style="width:150px;">DOB</th>
             <th style="width:150px;">DOD</th>
-            <th style="width:220px;">VOD (Playback)</th>
+            <th style="width:140px;">Recording</th>
             <th style="width:110px;">Live</th>
             <th style="width:110px;">Start time</th>
             <th style="width:110px;">End time</th>
@@ -143,12 +150,20 @@ final class All_Clients_Page {
         <tbody>
         <?php
         if ($posts) {
-          $live_label_id = (int) get_option(\KCFH\Streaming\Admin_UI::OPT_LIVE_CLIENT, 0);
           foreach ($posts as $p) {
             $dob  = get_post_meta($p->ID, '_kcfh_dob', true);
             $dod  = get_post_meta($p->ID, '_kcfh_dod', true);
             $play = get_post_meta($p->ID, '_kcfh_playback_id', true);
-            $is_live = ((int)$p->ID === $live_label_id);
+            $asset_id = get_post_meta($p->ID, '_kcfh_asset_id', true);
+            $thumbnail_url = is_string($play) && preg_match('/^[A-Za-z0-9_-]+$/D', $play)
+                ? add_query_arg(['width' => 240, 'height' => 135, 'time' => 0],
+                    'https://image.mux.com/' . rawurlencode($play) . '/thumbnail.jpg')
+                : '';
+            $recording_url = $thumbnail_url && is_string($asset_id) && $asset_id !== ''
+                ? add_query_arg(['page' => 'kcfh_vod_manager', 'asset_id' => $asset_id], admin_url('admin.php'))
+                : '';
+            $has_ended = Live_Scheduler::has_ended((int) $p->ID);
+            $is_live = ((int)$p->ID === $live_id) && !$has_ended;
 
             $startTimeStream= (int) get_post_meta($p->ID, \KCFH\Streaming\CPT_Client::META_START_AT, true);
             $endTimeStream = (int) get_post_meta($p->ID, \KCFH\Streaming\CPT_Client::META_END_AT, true);
@@ -157,20 +172,28 @@ final class All_Clients_Page {
             $view_link  = admin_url('admin.php?page='.esc_attr(self::SLUG).'&view='.$p->ID); // or front-end link if desired
             $nonce_live = wp_create_nonce('kcfh_set_live_' . $p->ID);
             $set_url    = admin_url('admin-post.php?action=kcfh_set_live&client_id=' . (int)$p->ID . '&_wpnonce=' . $nonce_live);
-            $unset_url  = admin_url('admin-post.php?action=kcfh_set_live&client_id=0&_wpnonce=' . wp_create_nonce('kcfh_set_live_0'));
+            $unset_url = add_query_arg('mode', 'unset', $set_url);
             ?> 
             <tr>
-              <td><?php echo (int)$p->ID; ?></td>
               <td><?php echo esc_html(get_the_title($p)); ?></td>
               <td><?php echo esc_html($dob ?: '—'); ?></td>
               <td><?php echo esc_html($dod ?: '—'); ?></td>
-              <td><?php echo $play ? '<code style="font-size:12px">'.esc_html($play).'</code>' : '—'; ?></td>
-              <td><?php echo $is_live ? '<span class="kcfh-badge kcfh-badge--live">Live Now</span>' : '—'; ?></td>
-              <td><?php echo esc_html($startTimeStream ?date_i18n('Y-m-d H:i:s', $startTimeStream): '—'); ?></td>
-              <td><?php echo esc_html($endTimeStream ?date_i18n('Y-m-d H:i:s', $endTimeStream): '—'); ?></td>
+              <td>
+                <?php if ($thumbnail_url): ?>
+                  <?php if ($recording_url): ?><a href="<?php echo esc_url($recording_url); ?>"><?php endif; ?>
+                  <img class="kcfh-vod-thumbnail" src="<?php echo esc_url($thumbnail_url); ?>" width="120" height="68" loading="lazy"
+                       alt="<?php echo esc_attr('Recording for ' . get_the_title($p)); ?>">
+                  <?php if ($recording_url): ?></a><?php endif; ?>
+                <?php else: ?>
+                  <span class="description">No recording</span>
+                <?php endif; ?>
+              </td>
+              <td><?php echo $is_live ? '<span class="kcfh-badge kcfh-badge--live">Live Now</span>' : ($has_ended ? 'Schedule ended' : '—'); ?></td>
+              <td><?php echo esc_html(self::format_schedule_time($startTimeStream)); ?></td>
+              <td><?php echo esc_html(self::format_schedule_time($endTimeStream)); ?></td>
               <td class="kcfh-actions">
                 <a href="<?php echo esc_url($edit_link); ?>">Edit</a>
-                <?php Admin_Util::DisplayIsLive($is_live, $set_url,$unset_url);?>
+                <?php if (!$has_ended && ($is_live || !$startTimeStream || $startTimeStream <= time())) Admin_Util::DisplayIsLive($is_live, $unset_url, $set_url); ?>
                 
 
               </td>
@@ -178,7 +201,7 @@ final class All_Clients_Page {
             <?php
           }
         } else {
-          echo '<tr><td colspan="7">No clients found.</td></tr>';
+          echo '<tr><td colspan="8">No clients found.</td></tr>';
         }
         ?>
         </tbody>

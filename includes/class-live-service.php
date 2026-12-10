@@ -115,36 +115,30 @@ class Live_Service {
   }
 
   /** Enable the shared camera and label the next Mux recording for a client. */
-  public static function refresh_for_client($client_id) {
+  public static function refresh_for_client($client_id, string $session_tag) {
     $live_stream_id = Streaming_Settings::get_live_stream_id();
     if ($live_stream_id === '') {
       return new \WP_Error('mux_live_stream_id', 'Mux Live Stream ID is not configured.');
     }
 
+    $stream = self::get_live_stream($live_stream_id);
+    if (is_wp_error($stream)) return $stream;
+    if (!in_array($stream['status'] ?? '', ['idle', 'disabled'], true) || !empty($stream['active_asset_id'])) {
+      return new \WP_Error('kcfh_mux_stream_busy', 'The shared Mux stream is still active or its state is unknown. Stop the encoder and wait for Mux to finish before starting another service.');
+    }
     $client_id = (int) $client_id;
-    $client_title = $client_id ? get_the_title($client_id) : '';
-
-    // Configure the next recording before enabling ingest. This prevents a
-    // continuously reconnecting Larix app from creating an unlabelled asset.
+    // Mux permits stream-level passthrough on PATCH, not asset-level tagging.
+    // WordPress associates the asset it observes while this stream marker is set.
     $updated = self::update_live_stream($live_stream_id, [
-      'reconnect_window' => 600,
-      'use_slate_for_standard_latency' => true,
-      'passthrough' => 'client-' . $client_id,
-      'new_asset_settings' => [
-        'playback_policies' => ['public'],
-        'passthrough' => 'client-' . $client_id,
-        'meta' => [
-          'title' => $client_title ?: 'KCFH live stream',
-          'creator_id' => 'kcfh-streaming',
-          'external_id' => 'client-' . $client_id,
-        ],
-      ],
+      'passthrough' => $session_tag,
     ]);
 
     if (is_wp_error($updated)) return $updated;
 
-    $enabled = self::enable_live_stream($live_stream_id);
-    if (is_wp_error($enabled)) return $enabled;
+    if ($stream['status'] === 'disabled') {
+      $enabled = self::enable_live_stream($live_stream_id);
+      if (is_wp_error($enabled)) return $enabled;
+    }
 
     return $updated;
   }

@@ -92,35 +92,36 @@ public static function query_clients_for_gallery(string $search = '', int $page 
     }
 
     $usable = [];
-    $now    = time();
 
     foreach ($ids as $id) {
         $id = (int) $id;
 
         // Extra safety: if someone messed with meta manually, honour it again.
-        $flag = get_post_meta($id, '_kcfh_show_in_gallery', true);
-        if (!in_array($flag, ['1', 'on', 'true'])) {
+        $client = get_post($id);
+        if (!Gallery_Utils::is_public_client($client)) {
             continue; // hard stop, no matter what playback/schedule says
         }
 
         // A) Playback (live or VOD)
-        $play        = Gallery_Utils::determine_playback_for_client($id);
-        $hasPlayback = (bool) $play;
+        $play        = Gallery_Utils::public_player_state($client);
+        $hasPlayback = isset($play['playback_id']);
+        $processing  = $play['state'] === 'processing';
 
-        // B) Scheduled future (start time in the future)
+        // B) Upcoming services, including a prepared stream waiting for its scheduled start to run.
         $startUtc         = (int) get_post_meta($id, \KCFH\Streaming\CPT_Client::META_START_AT, true);
-        $isScheduledFuture = $startUtc && ($startUtc > $now);
+        $isUpcoming = $play['state'] === 'upcoming';
 
         // If neither playback nor scheduled, skip
-        if (!$hasPlayback && !$isScheduledFuture) {
+        if (!$hasPlayback && !$isUpcoming && !$processing) {
             continue;
         }
 
         $usable[] = [
             'ID'           => $id,
             'playback_id'  => $hasPlayback ? $play['playback_id'] : '',
-            'is_live'      => $hasPlayback ? !empty($play['is_live']) : false,
-            'is_scheduled' => !$hasPlayback && $isScheduledFuture,
+            'is_live'      => $play['state'] === 'live',
+            'processing'   => $processing,
+            'is_scheduled' => $isUpcoming,
             'start_utc'    => $startUtc,
         ];
     }
@@ -302,6 +303,8 @@ public static function query_clients_for_gallery(string $search = '', int $page 
                     $startUtc,
                     wp_timezone()
                 );
+            } elseif (!empty($row['processing'])) {
+                $statusLine = 'Replay processing…';
             } elseif ($dateLine) {
                 $statusLine = $dateLine;
             }
@@ -311,7 +314,7 @@ public static function query_clients_for_gallery(string $search = '', int $page 
             if ($isLive) {
                 $badge = '<span class="kcfh-badge-live">LIVE</span>';
             } elseif ($isScheduled) {
-                $badge = '<span class="kcfh-badge-upcoming">UPCOMING</span>';
+                $badge = '<span class="kcfh-badge-upcoming">Upcoming</span>';
             }
 
             $html .= '<a class="kcfh-card" href="' . $link . '" data-name="' . esc_attr($name) . '">';
@@ -400,6 +403,8 @@ public static function query_clients_for_gallery(string $search = '', int $page 
                     $startUtc,
                     wp_timezone()
                 );
+            } elseif (!empty($row['processing'])) {
+                $statusLine = 'Replay processing…';
             } elseif ($dateLine) {
                 $statusLine = $dateLine;
             }
@@ -445,7 +450,7 @@ public static function query_clients_for_gallery(string $search = '', int $page 
             if ($isLive) {
                 $badge = '<span class="kcfh-badge-live">LIVE</span>';
             } elseif ($isScheduled) {
-                $badge = '<span class="kcfh-badge-upcoming">UPCOMING</span>';
+                $badge = '<span class="kcfh-badge-upcoming">Upcoming</span>';
             }
 
             $html .= '<a class="kcfh-card" href="' . $link . '" data-name="' . esc_attr($name) . '">';

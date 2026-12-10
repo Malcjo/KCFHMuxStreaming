@@ -8,17 +8,20 @@ if (!defined('ABSPATH')) exit;
 final class Menu {
     public static function boot(): void {
         add_action('admin_menu', [__CLASS__, 'register_menus']);
+        add_action('edit_form_top', [AdminToolbar::class, 'render_client_editor']);
         add_action('admin_enqueue_scripts', [Live::class, 'enqueue_assets']);
         add_action('admin_notices', [Connection_Settings_Page::class, 'render_setup_notice']);
 
         // Admin-post endpoints
         add_action('admin_post_kcfh_set_live',             [Live::class, 'handle_set_live']);
+        add_action('admin_post_kcfh_set_mux_ingest',       [Live::class, 'handle_mux_ingest']);
         add_action('admin_post_kcfh_save_live_settings',   [Live::class, 'handle_save_live_settings']);
         add_action('admin_post_kcfh_set_reconnect_window', [Live::class, 'handle_set_reconnect_window']);
         add_action('admin_post_kcfh_save_connection_settings', [Connection_Settings_Page::class, 'handle_save']);
         add_action('admin_post_kcfh_test_mux_connection',      [Connection_Settings_Page::class, 'handle_test']);
         add_action('admin_post_kcfh_enable_mp4',           [Vod_Manager::class, 'handle_enable_mp4']);
         add_action('admin_post_kcfh_download_mp4',         [Vod_Manager::class, 'handle_download_mp4']);
+        add_action('admin_post_kcfh_manage_recording',    [Vod_Manager::class, 'handle_manage_recording']);
         add_action('admin_post_kcfh_create_vod_clip',      [Vod_Manager::class, 'handle_create_clip']);
 
         // keep your existing assign_vod handler
