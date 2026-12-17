@@ -184,6 +184,7 @@ final class Live_Scheduler {
             if (!self::manually_disabled($stream_id)) {
                 return new \WP_Error('kcfh_mux_pause', 'Could not save the manual pause. No change was sent.');
             }
+            if ($owns_stream) $session = Live_Flip_Service::capture_recent_assets($owner, $session, $stream);
             if ($owns_stream && $status === 'active' && !empty($stream['active_asset_id'])) {
                 $asset = Asset_Service::get_asset_raw((string) $stream['active_asset_id']);
                 if (!is_wp_error($asset)) Live_Flip_Service::observe_active_asset($owner, $session, $stream, $asset);
@@ -193,6 +194,25 @@ final class Live_Scheduler {
             }
             if ($owns_stream) self::release_selection($owner);
             return true;
+        } finally {
+            VOD_Assignment::release_lock();
+        }
+    }
+
+    /** Serialise configuration changes with service preparation and shutdown. */
+    public static function configure_reconnect_window(string $stream_id, int $seconds) {
+        if (!VOD_Assignment::acquire_lock()) return new \WP_Error('kcfh_live_busy', 'Another stream update is in progress. Try again shortly.');
+        try {
+            if ($stream_id === '' || $stream_id !== Streaming_Settings::get_live_stream_id()) {
+                return new \WP_Error('kcfh_stream_changed', 'The configured Mux channel is missing or changed. Reload Live Settings.');
+            }
+            if (!Streaming_Settings::save_reconnect_window($seconds)) {
+                return new \WP_Error('kcfh_reconnect_save', 'Could not save the requested reconnect window.');
+            }
+            if (self::broadcast_owner()) {
+                return new \WP_Error('kcfh_reconnect_deferred', 'Desired setting saved. Mux was not changed because a service is reserved. The setting will be applied during the next new service preparation.');
+            }
+            return Live_Service::synchronise_reconnect_window($stream_id, $seconds);
         } finally {
             VOD_Assignment::release_lock();
         }
@@ -280,7 +300,7 @@ final class Live_Scheduler {
                 $tag = 'kcfh-' . $id . '-' . wp_generate_uuid4();
                 $configured = Live_Service::refresh_for_client($id, $tag);
                 if (is_wp_error($configured)) return $configured;
-                if (!Live_Flip_Service::begin($id, $stream_id, $tag, $started)) {
+                if (!Live_Flip_Service::begin($id, $stream_id, $tag, $started, $configured['kcfh_previous_asset_ids'] ?? null)) {
                     return new \WP_Error('kcfh_live_schedule', 'Mux was configured, but WordPress could not queue the replay check. Do not start the encoder; retry first.');
                 }
                 update_option(self::OPT_PREPARED_CLIENT, $id, false);
@@ -369,18 +389,25 @@ final class Live_Scheduler {
         }
     }
 
+    private static function explicitly_unset(int $id): bool {
+        [$start, $end] = self::window($id);
+        return (int) get_option(Admin_UI::OPT_LIVE_CLIENT, 0) !== $id &&
+            get_post_meta($id, self::SUPPRESSED, true) === "$start:$end";
+    }
+
     private static function check_broadcast_stop(bool $allow_fallback): void {
         $owner = self::broadcast_owner();
         if (!$owner) return;
         [, $end] = self::window($owner);
-        if (($end && $end > time()) || (!$end && !$allow_fallback)) return;
+        if (($end && $end > time() && !self::explicitly_unset($owner)) || (!$end && !$allow_fallback)) return;
         if (!VOD_Assignment::acquire_lock()) return;
         try {
             if ($owner !== self::broadcast_owner()) return;
             [, $end] = self::window($owner);
-            if (($end && $end > time()) || (!$end && !$allow_fallback)) return;
-            if ($end && !self::prepared_client()) update_option(self::OPT_PREPARED_CLIENT, $owner, false);
-            if ($end && self::prepared_client() === $owner) self::hide_selection_for_window($owner);
+            if (($end && $end > time() && !self::explicitly_unset($owner)) || (!$end && !$allow_fallback)) return;
+            $before_end = $end && $end > time();
+            if ($end && !$before_end && !self::prepared_client()) update_option(self::OPT_PREPARED_CLIENT, $owner, false);
+            if ($end && !$before_end && self::prepared_client() === $owner) self::hide_selection_for_window($owner);
             if (!Streaming_Settings::has_mux_credentials()) return;
             $stream_id = Streaming_Settings::get_live_stream_id();
             $session = Live_Flip_Service::session($owner);
@@ -388,11 +415,31 @@ final class Live_Scheduler {
             if ($stream_id === '' || $tag === '' || ($session['stream_id'] ?? '') !== $stream_id) return;
             $stream = Live_Service::get_live_stream($stream_id);
             if (is_wp_error($stream)) return;
+            $session = Live_Flip_Service::capture_recent_assets($owner, $session, $stream);
+            if (($session['tag'] ?? '') !== $tag) return;
             if (($stream['status'] ?? '') === 'disabled' && empty($stream['active_asset_id'])) {
                 self::release_selection($owner);
                 return;
             }
             $asset_id = $stream['active_asset_id'] ?? '';
+            // The existing Unset Live action hides public viewing immediately.
+            // Once Mux is idle, permit replay without waiting for a future end.
+            if ($before_end) {
+                if (($stream['status'] ?? '') === 'idle' && empty($asset_id) &&
+                    ($stream['passthrough'] ?? '') === $tag && self::explicitly_unset($owner)) {
+                    self::release_selection($owner);
+                }
+                return;
+            }
+            // An open-ended service keeps its original timeout across recording parts.
+            $first_started = (int) ($session['first_asset_started'] ?? 0);
+            if (!$end && ($stream['status'] ?? '') === 'idle' && empty($asset_id) &&
+                ($stream['passthrough'] ?? '') === $tag) {
+                if (self::explicitly_unset($owner) || ($first_started && time() - $first_started >= self::timeout_minutes() * 60)) {
+                    self::release_selection($owner);
+                }
+                return;
+            }
             if (!is_string($asset_id) || $asset_id === '' || ($stream['status'] ?? '') !== 'active') {
                 if ($end && ($stream['status'] ?? '') === 'idle' && empty($stream['active_asset_id']) &&
                     ($stream['passthrough'] ?? '') === $tag) {
@@ -406,7 +453,7 @@ final class Live_Scheduler {
             $session = Live_Flip_Service::observe_active_asset($owner, $session, $stream, $asset);
             if (($session['tag'] ?? '') !== $tag || !Live_Flip_Service::matches_asset($asset, $session)) return;
             if (!$end) {
-                $created_at = filter_var($asset['created_at'] ?? null, FILTER_VALIDATE_INT);
+                $created_at = filter_var($session['first_asset_started'] ?? $asset['created_at'] ?? null, FILTER_VALIDATE_INT);
                 if (!$created_at || $created_at < 0 || time() - $created_at < self::timeout_minutes() * 60) return;
             }
             $latest = Live_Service::get_live_stream($stream_id);

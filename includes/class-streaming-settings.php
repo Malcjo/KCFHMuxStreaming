@@ -13,6 +13,24 @@ final class Streaming_Settings
 {
     public const OPTION_CONNECTION_SETTINGS = 'kcfh_streaming_connection_settings';
 
+    public const OPTION_RECONNECT_WINDOW = 'kcfh_mux_reconnect_window';
+    public const DEFAULT_RECONNECT_WINDOW = 1800;
+    public const MAX_RECONNECT_WINDOW = 1800;
+
+    public static function reconnect_window(): int
+    {
+        $value = filter_var(get_option(self::OPTION_RECONNECT_WINDOW, self::DEFAULT_RECONNECT_WINDOW), FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 0, 'max_range' => self::MAX_RECONNECT_WINDOW]]);
+        return $value === false ? self::DEFAULT_RECONNECT_WINDOW : $value;
+    }
+
+    public static function save_reconnect_window(int $seconds): bool
+    {
+        if ($seconds < 0 || $seconds > self::MAX_RECONNECT_WINDOW) return false;
+        update_option(self::OPTION_RECONNECT_WINDOW, $seconds, false);
+        return self::reconnect_window() === $seconds;
+    }
+
     private const ENCRYPTION_CONTEXT = 'kcfh-streaming-connection-settings-v1';
     private const SODIUM_PREFIX = 'kcfh:v1:sodium:';
     private const OPENSSL_PREFIX = 'kcfh:v1:openssl:';

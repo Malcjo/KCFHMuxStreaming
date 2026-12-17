@@ -62,6 +62,31 @@ class Live_Service {
     return json_decode(wp_remote_retrieve_body($res), true);
   }
 
+  /** Update only an idle/disabled channel; never interrupt an existing recording. */
+  public static function synchronise_reconnect_window(string $stream_id, int $seconds, array $fields = []) {
+    if ($seconds < 0 || $seconds > Streaming_Settings::MAX_RECONNECT_WINDOW || $stream_id === '') {
+      return new \WP_Error('kcfh_reconnect_invalid', 'Invalid reconnect window or missing Mux stream ID.');
+    }
+    $stream = self::get_live_stream($stream_id);
+    if (is_wp_error($stream)) return $stream;
+    if (!in_array($stream['status'] ?? '', ['idle', 'disabled'], true) || !empty($stream['active_asset_id'])) {
+      return new \WP_Error('kcfh_mux_stream_busy', 'Mux is busy or its status is unknown. No configuration change was sent.');
+    }
+    $fields['reconnect_window'] = $seconds;
+    if (count($fields) !== 1 || !isset($stream['reconnect_window']) || (int)$stream['reconnect_window'] !== $seconds) {
+      $result = self::update_live_stream($stream_id, $fields);
+      if (is_wp_error($result)) return $result;
+    }
+    $verified = self::get_live_stream($stream_id);
+    if (is_wp_error($verified)) return $verified;
+    if (!isset($verified['reconnect_window']) || (int)$verified['reconnect_window'] !== $seconds ||
+        !in_array($verified['status'] ?? '', ['idle', 'disabled'], true) || !empty($verified['active_asset_id']) ||
+        (isset($fields['passthrough']) && ($verified['passthrough'] ?? '') !== $fields['passthrough'])) {
+      return new \WP_Error('kcfh_reconnect_unverified', 'Mux did not confirm the requested configuration on an inactive channel. Check Live Settings and retry.');
+    }
+    return $verified;
+  }
+
   /** Enable a Mux live stream so Larix/RTMP connections are accepted. */
   public static function enable_live_stream($live_stream_id) {
     return self::set_live_stream_enabled_state($live_stream_id, 'enable');
@@ -129,7 +154,7 @@ class Live_Service {
     $client_id = (int) $client_id;
     // Mux permits stream-level passthrough on PATCH, not asset-level tagging.
     // WordPress associates the asset it observes while this stream marker is set.
-    $updated = self::update_live_stream($live_stream_id, [
+    $updated = self::synchronise_reconnect_window($live_stream_id, Streaming_Settings::reconnect_window(), [
       'passthrough' => $session_tag,
     ]);
 
@@ -140,6 +165,9 @@ class Live_Service {
       if (is_wp_error($enabled)) return $enabled;
     }
 
+    // Snapshot recordings that existed before the session marker was changed.
+    // Mux's stream passthrough does not guarantee an identical asset passthrough.
+    $updated['kcfh_previous_asset_ids'] = array_values(array_filter((array) ($stream['recent_asset_ids'] ?? []), 'is_string'));
     return $updated;
   }
 

@@ -90,6 +90,24 @@ final class Live {
         submit_button('Save Settings');
         echo '</form>';
 
+        echo '<h2>Encoder reconnection</h2>';
+        $reconnect_notice = get_transient('kcfh_reconnect_notice_' . get_current_user_id());
+        if (is_array($reconnect_notice)) {
+            delete_transient('kcfh_reconnect_notice_' . get_current_user_id());
+            echo '<div class="notice notice-'.(!empty($reconnect_notice['error']) ? 'warning' : 'success').'"><p>'.esc_html($reconnect_notice['message']).'</p></div>';
+        }
+        $desired_window = Streaming_Settings::reconnect_window();
+        echo '<form method="post" action="'.esc_url(admin_url('admin-post.php')).'">';
+        wp_nonce_field('kcfh_set_reconnect_window');
+        echo '<input type="hidden" name="action" value="kcfh_set_reconnect_window">';
+        echo '<input type="hidden" name="stream_id" value="'.esc_attr($stream_id).'">';
+        echo '<table class="form-table"><tbody><tr><th scope="row"><label for="kcfh-reconnect-window">Desired Mux reconnect window</label></th><td>';
+        echo '<input type="number" id="kcfh-reconnect-window" name="window" min="0" max="1800" step="1" required value="'.esc_attr($desired_window).'" class="small-text"> seconds';
+        echo '<p class="description">Default: 1800 seconds (30 minutes). Mux may keep the recording open for this long after the encoder disconnects. WordPress protects the service independently. Changes are deferred while a service is reserved.</p>';
+        echo '</td></tr></tbody></table>';
+        submit_button('Save & synchronise reconnect window');
+        echo '</form>';
+
         echo '<h2>Larix Broadcaster Setup</h2>';
         echo '<table class="form-table"><tbody>';
 
@@ -129,7 +147,16 @@ final class Live {
                 echo '<tr><th>Live Stream ID</th><td><code>'.esc_html($stream_id).'</code></td></tr>';
                 echo '<tr><th>Status</th><td><code>'.esc_html($status).'</code></td></tr>';
                 echo '<tr><th>Latency Mode</th><td><code>'.esc_html($latency).'</code></td></tr>';
-                echo '<tr><th>Reconnect Window</th><td><code>'.esc_html($reconn).'</code> seconds</td></tr>';
+                echo '<tr><th>Reconnect Window (actual Mux)</th><td><code>'.esc_html(isset($ls['reconnect_window']) ? (string)$reconn : 'Unknown').'</code> seconds';
+                if (!isset($ls['reconnect_window']) || $reconn !== $desired_window) {
+                    echo '<p class="description">Not verified as synchronised with the desired setting. Save and synchronise when no service is reserved, or wait for the next preparation.</p>';
+                } else {
+                    echo '<p class="description">Matches the desired setting.</p>';
+                }
+                if ($latency === 'standard' && $desired_window > 60 && empty($ls['use_slate_for_standard_latency'])) {
+                    echo '<p class="description">Mux recommends enabling interruption slate for standard latency windows above 60 seconds. Slate settings have not been changed by this plugin.</p>';
+                }
+                echo '</td></tr>';
                 echo '</tbody></table>';
             }
         }
@@ -287,21 +314,20 @@ final class Live {
     }
 
     public static function handle_set_reconnect_window(): void {
-        if (!current_user_can('kcfh_streaming_access')) wp_die('Nope');
+        if (!current_user_can('manage_options') || !current_user_can('kcfh_streaming_access')) wp_die('Permission denied');
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') wp_die('Use the Live Settings form.');
         check_admin_referer('kcfh_set_reconnect_window');
-
-        $win = isset($_POST['window']) ? (int) $_POST['window'] : 0;
-        $win = max(0, min(1800, $win));
-
-        $live_stream_id = Streaming_Settings::get_live_stream_id();
-        if ($live_stream_id && class_exists(Live_Service::class)) {
-            $resp = Live_Service::update_live_stream($live_stream_id, ['reconnect_window' => $win]);
-            if (is_wp_error($resp)) {
-                wp_safe_redirect(admin_url('admin.php?page=kcfh_live_settings&updated=0&kcfh_msg='.rawurlencode($resp->get_error_message())));
-                exit;
-            }
-        }
-        wp_safe_redirect(admin_url('admin.php?page=kcfh_live_settings&updated=1'));
+        $window = isset($_POST['window']) && is_string($_POST['window'])
+            ? filter_var(wp_unslash($_POST['window']), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => Streaming_Settings::MAX_RECONNECT_WINDOW]]) : false;
+        $stream_id = isset($_POST['stream_id']) && is_string($_POST['stream_id']) ? sanitize_text_field(wp_unslash($_POST['stream_id'])) : '';
+        $result = $window === false
+            ? new \WP_Error('kcfh_reconnect_invalid', 'Enter a whole number between 0 and 1800 seconds.')
+            : Live_Scheduler::configure_reconnect_window($stream_id, $window);
+        set_transient('kcfh_reconnect_notice_' . get_current_user_id(), [
+            'error' => is_wp_error($result),
+            'message' => is_wp_error($result) ? $result->get_error_message() : 'Mux confirmed the requested reconnect window.',
+        ], 120);
+        wp_safe_redirect(admin_url('admin.php?page=kcfh_live_settings'));
         exit;
     }
 }

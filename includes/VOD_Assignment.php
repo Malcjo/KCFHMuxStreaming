@@ -88,8 +88,7 @@ final class VOD_Assignment {
                 foreach ($client_ids as $client_id) {
                     $session = Live_Flip_Service::session((int) $client_id);
                     if (($session['state'] ?? '') !== 'pending') continue;
-                    $could_match_unobserved = empty($session['observed_asset_id']) &&
-                        ($session['stream_id'] ?? '') === $live_stream_id &&
+                    $could_match_unobserved = ($session['stream_id'] ?? '') === $live_stream_id &&
                         (int) ($asset['created_at'] ?? 0) >= (int) ($session['started'] ?? 0) - 5;
                     if ($could_match_unobserved || Live_Flip_Service::matches_asset($asset, $session)) {
                         return new \WP_Error('kcfh_vod_pending', 'This video is still being linked to a client. Wait for replay processing before deleting.');
@@ -130,6 +129,10 @@ final class VOD_Assignment {
             if (get_post_type($client_id) !== CPT_Client::POST_TYPE ||
                 ($session !== null && Live_Flip_Service::session($client_id) !== $session)) {
                 return new \WP_Error('kcfh_replay_stale', 'The client or broadcast has changed. No assignment was changed.');
+            }
+            // Recheck ownership under the same lock used by the scheduler.
+            if ($session !== null && Live_Scheduler::owns_broadcast($client_id)) {
+                return new \WP_Error('kcfh_service_open', 'The service is still open. Replay assignment will retry after it ends.');
             }
             foreach (self::assigned_clients($asset_id) as $owner) {
                 if ((int) $owner !== $client_id) {

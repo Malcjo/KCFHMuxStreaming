@@ -69,7 +69,16 @@
 
 .kcfh-empty { color: #6b7280; margin: 1rem 0; }
 
-.kcfh-single { max-width: 1080px; margin: 0 auto; }
+.kcfh-single 
+{ 
+  display:block;
+  width:100%;
+  max-width: 1080px;
+  min-width: 0;
+  margin: 0 auto;
+  box-sizing: border-box;
+  align-self: stretch; 
+}
 .kcfh-back { display: inline-block; margin-bottom: .75rem; }
 .kcfh-single-title { margin: .25rem 0; }
 .kcfh-single-dates { color: #6b7280; margin-bottom: .75rem; }
